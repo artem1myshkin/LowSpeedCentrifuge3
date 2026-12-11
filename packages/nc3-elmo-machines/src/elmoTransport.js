@@ -14,6 +14,20 @@ const START_RETRY_MS = 5000;
 const MAX_START_RETRIES = 2;
 // Includes time to recover a lost echo or an incomplete status poll.
 const START_CHECK_TIMEOUT_MS = 20000;
+// Homing arming check (Recommendations section 6, step 3: "bit 7 of SR must become 1" BEFORE the
+// revolution). Stand 2026-12-11: the drive echoed HM[1]=1 without an error, SR bit 7 stayed 0
+// and the axis made a full revolution with the search inactive; a second search worked.
+// Every SR read of a homing batch that comes after HM[1]=1 is such a check. A bit that is 0 is
+// read once more after HOMING_ARM_SETTLE_MS (a status bit may lag); if it is still 0 the batch
+// goes back to the start of the arming sequence - HM[1]=0 when the batch has one, else HM[1]=1 -
+// which is what a second manual search sends (the setters in between are idempotent).
+// After MAX_HOMING_REARMS repeats:
+//   - with meta.verifyMotionStart (scenario) the command fails with 'homing_not_armed' and BG is
+//     never sent - the scenario cannot use a revolution without a search;
+//   - without it (operator search) CMD.HOMING_UNARMED is emitted and the batch goes on: the
+//     revolution runs as it did before this check existed, and the operator repeats the search.
+const HOMING_ARM_SETTLE_MS = 100;
+const MAX_HOMING_REARMS = 3;
 
 // ElmoTransport — single serialized owner of the ELMO UDP link (plan §4, reworked for UDP).
 //
@@ -43,6 +57,8 @@ const START_CHECK_TIMEOUT_MS = 20000;
 //                              lost datagram during a long wait re-polls instead of tripping
 //                              the ST;MO=0 safety stop on a healthy drive (B1.8)
 //   soReadyTimeoutMs        -> max wait after MO=1 until SO becomes 1 (default 30000)
+//   homingArmSettleMs       -> pause before the SR re-read / the repeated HM[1]=1 (default 100)
+//   maxHomingRearms         -> repeats of HM[1]=1 before 'homing_not_armed' (default 3)
 //   envelope meta.minMotionMs -> earliest time after BG at which MS=0/1 counts as motion done
 //   statePeriodMs           -> minimal state-poll cadence (default 1000)
 //   probeCmd                -> liveness probe sent on connect (default single TM read)
@@ -69,6 +85,8 @@ function createElmoTransport(effects) {
   const statePeriodMs = e.statePeriodMs == null ? 1000 : e.statePeriodMs;
   const motionPollDelayMs = e.motionPollDelayMs == null ? 500 : e.motionPollDelayMs;
   const motionDoneTimeoutMs = e.motionDoneTimeoutMs == null ? 120000 : e.motionDoneTimeoutMs;
+  const homingArmSettleMs = e.homingArmSettleMs == null ? HOMING_ARM_SETTLE_MS : e.homingArmSettleMs;
+  const maxHomingRearms = e.maxHomingRearms == null ? MAX_HOMING_REARMS : e.maxHomingRearms;
   const probeCmd = e.probeCmd || 'TM';
   const initialFullState = e.initialFullState !== false;
   const pollOptions = e.pollOptions || {};
@@ -288,6 +306,46 @@ function createElmoTransport(effects) {
     return isAckable(env) && isMoOnCommand(commandFor(env));
   }
 
+  // PX value of the last PX read among batch replies (undefined: none).
+  function lastPxOf(parts) {
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const px = parseElmoScalars(String(parts[i])).px;
+      if (Number.isFinite(px)) return px;
+    }
+    return undefined;
+  }
+
+  // Index of HM[1]=1 in a homing batch (meta.homing), or -1.
+  function homingArmIndex(env) {
+    if (!isAckable(env) || !isMultiPart(env) || !env.meta || !env.meta.homing) return -1;
+    return env.cmds.findIndex((cmd) => /^HM\[1\]\s*=\s*1$/i.test(String(cmd == null ? '' : cmd).trim()));
+  }
+
+  // Where a repeated arming starts: the last HM[1]=0 before HM[1]=1, else HM[1]=1 itself.
+  function homingRearmIndex(env) {
+    const armAt = homingArmIndex(env);
+    for (let i = armAt - 1; i >= 0; i--) {
+      if (/^HM\[1\]\s*=\s*0$/i.test(String(env.cmds[i] == null ? '' : env.cmds[i]).trim())) return i;
+    }
+    return armAt;
+  }
+
+  function homingSrBitOf(env) {
+    const bit = Number(env && env.meta && env.meta.homingSrBit);
+    return Number.isInteger(bit) && bit >= 0 && bit <= 31 ? bit : 7;
+  }
+
+  // The reply in hand answers an SR read that follows HM[1]=1 in a homing batch:
+  // 'armed' / 'not_armed'. null: not such a read, or SR did not parse (then nothing is decided).
+  function homingArmState(env, raw) {
+    const armAt = homingArmIndex(env);
+    if (armAt < 0 || cursorOf(env) <= armAt || env.homingArmGaveUp) return null;
+    if (String(commandFor(env) == null ? '' : commandFor(env)).trim().toUpperCase() !== 'SR') return null;
+    const sr = parseElmoScalars(raw).sr;
+    if (!Number.isFinite(sr)) return null;
+    return ((sr >>> homingSrBitOf(env)) & 1) === 1 ? 'armed' : 'not_armed';
+  }
+
   // 'PA=@PX<+/-ticks>' — dynamic one-revolution target: the absolute position is computed
   // from the PX read answered right before this part, not from a poll snapshot taken before
   // a head switch (stale and scaled in old-resolution ticks). meta.targetPosition is patched
@@ -453,6 +511,17 @@ function createElmoTransport(effects) {
         return cursorOf(env) < env.cmds.length - 1;
       },
       needsSoReadyWait: ({ context }) => needsSoReadyWait(context.inFlight),
+      // Homing arming check, in this order: read SR once more; repeat HM[1]=1; give up.
+      homingArmRecheck: ({ context, event }) => homingArmState(context.inFlight, event.raw) === 'not_armed'
+        && context.inFlight.homingArmRecheckAt !== cursorOf(context.inFlight),
+      homingRearm: ({ context, event }) => homingArmState(context.inFlight, event.raw) === 'not_armed'
+        && (Number(context.inFlight.homingRearms) || 0) < maxHomingRearms,
+      // Repeats used up. Scenario (start check requested): fail before BG.
+      homingArmFailed: ({ context, event }) => homingArmState(context.inFlight, event.raw) === 'not_armed'
+        && !!(context.inFlight.meta && context.inFlight.meta.verifyMotionStart),
+      // Operator search: report and go on with the batch.
+      homingArmGiveUp: ({ context, event }) => homingArmState(context.inFlight, event.raw) === 'not_armed'
+        && cursorOf(context.inFlight) < context.inFlight.cmds.length - 1,
       soReadyAndHasPendingCommandPart: ({ context, event }) => soReadyAndHasPendingCommandPart(context.inFlight, event.raw),
       soReady: ({ event }) => soReadyFromRaw(event.raw),
       moOnRejected: ({ context, event }) => needsSoReadyWait(context.inFlight) && String(event.raw == null ? '' : event.raw).includes('?'),
@@ -491,6 +560,7 @@ function createElmoTransport(effects) {
       RECONNECT_DELAY: () => reconnectMs,
       SO_READY_TIMEOUT: () => soReadyTimeoutMs,
       MOTION_POLL_DELAY: () => motionPollDelayMs,
+      HOMING_ARM_SETTLE: () => homingArmSettleMs,
     },
     actions: {
       configurePoll: assign(({ context, event }) => {
@@ -679,6 +749,78 @@ function createElmoTransport(effects) {
           },
         };
       }),
+
+      // Homing arming check: the SR read at this cursor gets one repeat after the settle time.
+      markHomingRecheck: assign(({ context }) => ({
+        inFlight: { ...context.inFlight, homingArmRecheckAt: cursorOf(context.inFlight) },
+      })),
+
+      // SR bit still 0: go back to the start of the arming sequence. The replies collected from
+      // there on are dropped, so the raw forwarded downstream holds one pass only. The SO reply
+      // of a full init is an extra part without a command of its own - keep that offset.
+      rearmHoming: assign(({ context, event }) => {
+        const env = context.inFlight;
+        const armAt = homingRearmIndex(env);
+        const parts = env.parts || [];
+        const keep = Math.max(0, armAt + (parts.length - cursorOf(env)));
+        const rearms = (Number(env.homingRearms) || 0) + 1;
+        // PX before this arming: the last read ahead of the sequence, or - for a repeat - the
+        // read that followed the previous HM[1]=1.
+        const pxAfter = lastPxOf(parts.slice(keep));
+        const pxBefore = env.homingLastPx !== undefined ? env.homingLastPx : lastPxOf(parts.slice(0, keep));
+        emitEvent({
+          type: 'CMD.HOMING_REARM',
+          id: env.id,
+          attempt: rearms,
+          limit: maxHomingRearms,
+          sr: parseElmoScalars(event.raw).sr,
+          bit: homingSrBitOf(env),
+          pxBefore,
+          pxAfter,
+          topic: topicFor(env),
+          meta: env.meta || {},
+        });
+        return {
+          inFlight: {
+            ...env, cursor: armAt, parts: parts.slice(0, keep), homingRearms: rearms, homingArmRecheckAt: -1,
+            homingLastPx: pxAfter !== undefined ? pxAfter : pxBefore,
+          },
+        };
+      }),
+
+      // Operator search, repeats used up: tell the journal and let the batch go on. The flag
+      // stops the check for the SR reads that follow.
+      giveUpHomingArm: assign(({ context, event }) => {
+        const env = context.inFlight;
+        emitEvent({
+          type: 'CMD.HOMING_UNARMED',
+          id: env.id,
+          attempts: (Number(env.homingRearms) || 0) + 1,
+          sr: parseElmoScalars(event.raw).sr,
+          bit: homingSrBitOf(env),
+          topic: topicFor(env),
+          meta: env.meta || {},
+        });
+        return { inFlight: { ...env, homingArmGaveUp: true } };
+      }),
+
+      // The search did not arm: fail BEFORE BG, so the axis does not turn for nothing.
+      failHomingNotArmed: ({ context, event }) => {
+        const env = context.inFlight;
+        const sr = parseElmoScalars(event.raw).sr;
+        emitEvent({
+          type: 'CMD.FAILED',
+          id: env.id,
+          reason: 'homing_not_armed',
+          beforeBg: true,
+          sr,
+          bit: homingSrBitOf(env),
+          attempts: (Number(env.homingRearms) || 0) + 1,
+          message: 'SR bit ' + homingSrBitOf(env) + ' stayed 0 after HM[1]=1 (SR=' + sr + ')',
+          topic: topicFor(env),
+          meta: env.meta || {},
+        });
+      },
 
       collectSoReadyPart: assign(({ context, event }) => {
         const env = context.inFlight;
@@ -1055,6 +1197,11 @@ function createElmoTransport(effects) {
                 { guard: 'moOnRejected', target: 'idle', actions: ['resetMiss', 'reportRejectedPart', 'failMotorOnRejected', 'sendEmergencyStop', 'dropQueuedMotion', 'freeInFlight'] },
                 { guard: 'needsSoReadyWait', target: 'waitingForSoReady', actions: ['resetMiss', 'reportRejectedPart', 'forwardBatchParts', 'collectPollPart', 'markSoWait'] },
                 { guard: 'needsMotionDoneWait', target: 'waitingForMotionDone', actions: ['resetMiss', 'reportRejectedPart', 'forwardBatchParts', 'markMotionWait'] },
+                // Homing: SR after HM[1]=1 shows the search not armed (see HOMING_ARM_SETTLE_MS).
+                { guard: 'homingArmRecheck', target: 'homingArmSettle', actions: ['resetMiss', 'markHomingRecheck'] },
+                { guard: 'homingRearm', target: 'homingArmSettle', actions: ['resetMiss', 'rearmHoming'] },
+                { guard: 'homingArmFailed', target: 'idle', actions: ['resetMiss', 'forwardBatchParts', 'failHomingNotArmed', 'freeInFlight'] },
+                { guard: 'homingArmGiveUp', target: 'sendingNextPart', actions: ['resetMiss', 'giveUpHomingArm', 'collectPollPart'] },
                 { guard: 'hasNextPollPart', target: 'sendingNextPart', actions: ['resetMiss', 'reportRejectedPart', 'collectPollPart'] },
                 { target: 'dispatch', actions: ['resetMiss', 'reportRejectedPart', 'ingestResp', 'forwardAndAck', 'enqueueDiagnosticOnBadPoll', 'enqueueConfirmPoll'] },
               ],
@@ -1256,6 +1403,18 @@ function createElmoTransport(effects) {
           sendingNextPart: {
             entry: 'sendInFlight',
             always: 'awaiting',
+          },
+          // Homing arming check: wait, then send the part at the cursor again - the same SR read,
+          // or HM[1]=1 after rearmHoming moved the cursor back. Nothing is in flight meanwhile,
+          // so a late reply is ignored; a stop ends the command as in 'awaiting'.
+          homingArmSettle: {
+            after: { HOMING_ARM_SETTLE: 'sendingNextPart' },
+            on: {
+              'UI.CMD': [
+                { guard: 'operatorAbortCommand', target: 'idle', actions: ['failInFlightAborted', 'freeInFlight', 'clearSoWait', 'clearMotionWait', 'enqueueCmd'] },
+                { actions: 'enqueueCmd' },
+              ],
+            },
           },
           dispatch: {
             entry: 'freeInFlight',

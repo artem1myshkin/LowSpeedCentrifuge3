@@ -139,7 +139,7 @@ check('CommandHandler manual driveInit: HM reset + one revolution, MS completion
   const ctx = makeCtx({ settings, nc3, current_range: 'high', drive_state: { position: 1000, resolution: 'high' } });
   const r = runNode('CommandHandler', { topic: 'driveInit', payload: null }, ctx);
   const cmds = r.out.payload.split(/;\r/).map(s => s.replace(/\r$/, ''));
-  assert.deepEqual(cmds.slice(0, 6), ['HM[3]=3', 'HM[4]=2', 'HM[5]=0', 'HM[1]=0', 'HM[1]=1', 'SR']);
+  assert.deepEqual(cmds.slice(0, 8), ['PX', 'HM[1]=0', 'HM[3]=3', 'HM[4]=2', 'HM[5]=0', 'HM[1]=1', 'PX', 'SR']);
   assert.ok(cmds.includes('PR=262144000'), 'PR one revolution: ' + cmds.join(' '));
   assert.equal(cmds[cmds.length - 1], 'BG');
   assert.equal(cmds.find(c => c.startsWith('SP=')), 'SP=3640889');
@@ -166,7 +166,9 @@ check('CommandHandler full driveInit: stage 3 writes TR from settings and PX=0; 
   assert.ok(/PX=0\r$/.test(stage3), 'PX=0 must be last in stage 3: ' + JSON.stringify(stage3.slice(-20)));
   const stage5 = r.sent[4][0].payload;
   assert.ok(stage5.includes('MO=1;\rOL[1];'), stage5);
-  assert.ok(stage5.includes('HM[1]=0;\rHM[1]=1;\rSR;\r'), stage5);
+  assert.ok(stage5.includes('ER[2]=3276800;\rPX;\rHM[1]=0;\rHM[3]=3;\rHM[4]=2;\rHM[5]=0;\rHM[1]=1;\rPX;\rSR;\r'), stage5);
+  assert.ok(/PR=6553600;\rSR;\rBG\r$/.test(stage5), 'SR is read again right before BG: ' + stage5);
+  assert.equal(r.sent[4][0].elmo_meta.homingSrBit, 7);
   assert.ok(/BG\r$/.test(stage5));
   assert.equal(r.sent[4][0].elmo_meta.waitForMotionDone, true);
   assert.equal(r.sent[4][0].elmo_meta.resolution, 'low');
@@ -440,7 +442,7 @@ check('Scenario startup verifies BG for homing, JV and JP; pre-ACK polls cannot 
     assert.equal(init.payload.verifyMotionStart, true);
     const staged = runNode('CommandHandler', init, ctx);
     staged.timers.forEach(t => t.fn());
-    assert.match(staged.sent.at(-1)[0].payload, /PR=\d+;\rPX;\rVX;\rBG\r$/);
+    assert.match(staged.sent.at(-1)[0].payload, /PR=\d+;\rSR;\rPX;\rVX;\rBG\r$/);
     assert.equal(staged.sent.at(-1)[0].elmo_meta.verifyMotionStart, true);
     const cancelled = runNode('CommandHandler', init, ctx);
     runNode('CommandHandler', { topic: 'drive_stop' }, ctx);
@@ -543,6 +545,105 @@ check('DriveInitState: index capture emits homing_stop; the resulting abort comp
   r = runNode('DriveInitState', { topic: 'CMD.ACKED', payload: { topic: 'homing_stop', raw: 'ST;;HM[7];123456;PX;789;MS;0;' } }, ctx);
   assert.equal(r.out[0].payload.hm7_offset, 123456);
   assert.ok(/HM\[7\]=123456, PX=789/.test(r.out[1].payload.message), r.out[1].payload.message);
+});
+
+// ---------------- homing arming check (stand 2026-12-11: HM[1]=1 accepted, SR bit 7 stayed 0) ----------------
+check('Homing arming check: batch order, SR again before BG, SR bit in the meta for every mode', () => {
+  const ctx = makeCtx({ settings, nc3, current_range: 'high', drive_state: { position: 1000, resolution: 'high' } });
+  let r = runNode('CommandHandler', { topic: 'driveInit', payload: null }, ctx);
+  let cmds = r.out.payload.split(/;\r/).map(s => s.replace(/\r$/, ''));
+  assert.equal(r.out.elmo_meta.homing, true);
+  assert.equal(r.out.elmo_meta.homingSrBit, 7, 'manual mode: the transport needs the bit for the check');
+  assert.equal(r.out.elmo_meta.verifyMotionStart, undefined);
+  assert.deepEqual(cmds.slice(-3), ['PR=262144000', 'SR', 'BG']);
+  assert.ok(cmds.indexOf('HM[1]=0') < cmds.indexOf('HM[3]=3'), 'HM[1]=0 comes before the HM settings: ' + cmds.join(' '));
+  assert.equal(cmds.filter(c => c === 'HM[1]=1').length, 1);
+  r = runNode('CommandHandler', { topic: 'driveInit', payload: { resolution: 'high', verifyMotionStart: true } }, ctx);
+  cmds = r.out.payload.split(/;\r/).map(s => s.replace(/\r$/, ''));
+  assert.deepEqual(cmds.slice(-5), ['PR=262144000', 'SR', 'PX', 'VX', 'BG'], 'PX and VX stay the last two reads before BG');
+  assert.equal(r.out.elmo_meta.verifyMotionStart, true);
+  assert.equal(r.out.elmo_meta.homingSrBit, 7);
+});
+
+check('DriveInitState: repeated arming is journaled with SR and PX; not armed -> failure without a revolution', () => {
+  const ctx = makeCtx({ settings, current_range: 'high', logs: [] });
+  const meta = { topic: 'driveInit', resolution: 'high', initMode: 'manual', waitForMotionDone: true, revolutionTicks: 262144000, homingSpeedDegSec: 5 };
+  runNode('DriveInitState', { topic: 'CMD.STARTED', payload: { topic: 'driveInit', meta } }, ctx);
+  // The drive set PX to 0 at HM[1]=1 without motion: the search fired at once.
+  let r = runNode('DriveInitState', { topic: 'CMD.HOMING_REARM', payload: { type: 'CMD.HOMING_REARM', topic: 'driveInit', attempt: 1, limit: 3, sr: 16, bit: 7, pxBefore: 2912711, pxAfter: 0, meta } }, ctx);
+  let j = r.out[1].payload;
+  assert.equal(j.type, 'warning');
+  assert.ok(/привод не взвёл поиск после HM\[1\]=1 \(high\): SR=16, PX 2912711 → 0 \(счётчик изменён приводом без движения/.test(j.message), j.message);
+  assert.ok(/повтор взвода 1\/3$/.test(j.message), j.message);
+  assert.ok(/did not arm the search after HM\[1\]=1/.test(j.message_en) && /arming again 1\/3$/.test(j.message_en), j.message_en);
+  assert.equal(r.out[0], null, 'the search state is not changed by the repeat');
+  assert.equal(ctx.global.get('drive_init_state').in_progress, true);
+  // PX did not change: the command had no effect.
+  r = runNode('DriveInitState', { topic: 'CMD.HOMING_REARM', payload: { topic: 'driveInit', attempt: 2, limit: 3, sr: 16, bit: 7, pxBefore: 2912711, pxAfter: 2912713, meta } }, ctx);
+  assert.ok(!/счётчик изменён/.test(r.out[1].payload.message), r.out[1].payload.message);
+  assert.ok(/PX 2912711 → 2912713; повтор взвода 2\/3$/.test(r.out[1].payload.message), r.out[1].payload.message);
+  // No PX reads in the event (older batch): dashes, no exception.
+  r = runNode('DriveInitState', { topic: 'CMD.HOMING_REARM', payload: { topic: 'driveInit', attempt: 3, limit: 3, sr: 16, meta } }, ctx);
+  assert.ok(/SR=16, PX — → —; повтор взвода 3\/3$/.test(r.out[1].payload.message), r.out[1].payload.message);
+  // Operator search, all repeats used: the revolution runs, the journal says so.
+  r = runNode('DriveInitState', { topic: 'CMD.HOMING_UNARMED', payload: { type: 'CMD.HOMING_UNARMED', topic: 'driveInit', attempts: 4, sr: 16, bit: 7, meta } }, ctx);
+  assert.equal(r.out[1].payload.type, 'warning');
+  assert.ok(/поиск не взвёлся \(high\): бит 7 SR остался 0, попыток: 4, SR=16\. Оборот выполняется без активного поиска/.test(r.out[1].payload.message), r.out[1].payload.message);
+  assert.ok(/runs with no active search/.test(r.out[1].payload.message_en), r.out[1].payload.message_en);
+  assert.equal(ctx.global.get('drive_init_state').in_progress, true);
+  // Scenario, all repeats used: the transport fails the command before BG.
+  r = runNode('DriveInitState', { topic: 'CMD.FAILED', payload: { type: 'CMD.FAILED', topic: 'driveInit', reason: 'homing_not_armed', beforeBg: true, sr: 16, bit: 7, attempts: 4, meta } }, ctx);
+  assert.equal(r.out[0].payload.status, 'failed');
+  assert.equal(r.out[0].payload.in_progress, false);
+  assert.ok(/не выполнен \(high\): поиск не активировался: бит 7 SR остался 0 после HM\[1\]=1 \(попыток: 4, SR=16\); ось не вращалась/.test(r.out[1].payload.message), r.out[1].payload.message);
+  assert.ok(/the axis did not turn/.test(r.out[1].payload.message_en), r.out[1].payload.message_en);
+  // The start check after BG (scenario) keeps its short text.
+  const ctx2 = makeCtx({ settings, current_range: 'high', logs: [] });
+  runNode('DriveInitState', { topic: 'CMD.STARTED', payload: { topic: 'driveInit', meta } }, ctx2);
+  r = runNode('DriveInitState', { topic: 'CMD.FAILED', payload: { topic: 'driveInit', reason: 'homing_not_armed', meta } }, ctx2);
+  assert.ok(/не выполнен \(high\): поиск метки не активирован$/.test(r.out[1].payload.message), r.out[1].payload.message);
+});
+
+check('ScenarioManager: a search that did not arm stops the scenario with a clear text', () => {
+  const ctx = makeCtx({ settings, nc3, current_range: 'high', logs: [] });
+  ctx.global.set('scenario_state', { enabled: true, status: 'drive_init_pending', current_step: 0, steps: [{ speed: 10, hold: 5 }], speed_request_id: 3 });
+  const meta = { topic: 'driveInit', resolution: 'high', homing: true };
+  let r = runNode('ScenarioManager', { topic: 'CMD.FAILED', payload: { type: 'CMD.FAILED', topic: 'driveInit', reason: 'homing_not_armed', beforeBg: true, sr: 16, bit: 7, attempts: 4, message: 'SR bit 7 stayed 0 after HM[1]=1 (SR=16)', meta } }, ctx);
+  let st = ctx.global.get('scenario_state');
+  assert.equal(st.status, 'error');
+  assert.equal(st.last_error, 'Поиск нулевой метки не активировался: бит 7 SR остался 0 после HM[1]=1 (попыток: 4, SR=16); ось не вращалась');
+  assert.ok(/did not arm: SR bit 7 stayed 0 after HM\[1\]=1 \(attempts: 4, SR=16\); the axis did not turn$/.test(st.last_error_en), st.last_error_en);
+  assert.ok(r, 'the failure gives an output');
+  // The start check after BG (no beforeBg) has the short form.
+  ctx.global.set('scenario_state', { enabled: true, status: 'drive_init_pending', current_step: 0, steps: [{ speed: 10, hold: 5 }], speed_request_id: 3 });
+  runNode('ScenarioManager', { topic: 'CMD.FAILED', payload: { topic: 'driveInit', reason: 'homing_not_armed', meta } }, ctx);
+  st = ctx.global.get('scenario_state');
+  assert.equal(st.last_error, 'Поиск нулевой метки не активировался: бит 7 SR остался 0 после HM[1]=1');
+});
+
+check('DriveInitState: drive replies in the PARAM<CR>VALUE form give HM[7], PX and SR to the journal', () => {
+  // Stand 2026-12-11: the journal always showed "HM[7]=—, PX=—" and no PX in the failure text.
+  const meta = { topic: 'driveInit', resolution: 'high', initMode: 'manual', waitForMotionDone: true, revolutionTicks: 262144000, homingSpeedDegSec: 5 };
+  const ctx = makeCtx({ settings, current_range: 'high', logs: [] });
+  runNode('DriveInitState', { topic: 'CMD.STARTED', payload: { topic: 'driveInit', meta } }, ctx);
+  let r = runNode('DriveInitState', { topic: 'CMD.ACKED', payload: { topic: 'homing_stop', raw: 'ST;HM[7]\r153427058;PX\r932584;MS\r0;' } }, ctx);
+  assert.equal(r.out[0].payload.hm7_offset, 153427058);
+  assert.ok(/HM\[7\]=153427058, PX=932584/.test(r.out[1].payload.message), r.out[1].payload.message);
+  // A full revolution with the search armed and no capture: SR and PX come from the last motion poll.
+  const ctx2 = makeCtx({ settings, current_range: 'high', logs: [] });
+  runNode('DriveInitState', { topic: 'CMD.STARTED', payload: { topic: 'driveInit', meta } }, ctx2);
+  for (let k = 0; k <= 72; k++) runNode('DriveInitState', { topic: 'poll_data', payload: { sr: 144, sr_status: { homing_active: true, amplifier_code: 0 }, position: k * 3640889, ms: 2, resolution: 'high' } }, ctx2);
+  r = runNode('DriveInitState', { topic: 'CMD.COMPLETED', payload: { type: 'CMD.COMPLETED', topic: 'driveInit', meta, raw: 'MS\r0;TM\r1;PX\r262144008;VX\r0;SR\r144;' } }, ctx2);
+  assert.equal(r.out[0].payload.status, 'failed');
+  assert.ok(/бит 7 SR остался 1/.test(r.out[1].payload.message), r.out[1].payload.message);
+  assert.ok(/пройдено 360°, PX=262144008\)/.test(r.out[1].payload.message), r.out[1].payload.message);
+  // The capture seen only in the last poll (CR form) is still a found mark.
+  const ctx3 = makeCtx({ settings, current_range: 'high', logs: [] });
+  runNode('DriveInitState', { topic: 'CMD.STARTED', payload: { topic: 'driveInit', meta } }, ctx3);
+  for (let k = 0; k <= 40; k++) runNode('DriveInitState', { topic: 'poll_data', payload: { sr: 144, sr_status: { homing_active: true, amplifier_code: 0 }, position: k * 3640889, ms: 2, resolution: 'high' } }, ctx3);
+  r = runNode('DriveInitState', { topic: 'CMD.COMPLETED', payload: { type: 'CMD.COMPLETED', topic: 'driveInit', meta, raw: 'MS\r0;TM\r1;PX\r1200;VX\r0;SR\r16;' } }, ctx3);
+  assert.equal(r.out[0].payload.status, 'done', JSON.stringify(r.out[1] && r.out[1].payload));
+  assert.equal(r.out[0].payload.null_mark, 'found');
 });
 
 check('DriveInitState: operator STOP without index capture is still a failure', () => {

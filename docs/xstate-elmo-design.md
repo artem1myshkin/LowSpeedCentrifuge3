@@ -181,6 +181,8 @@ External package: packages/nc3-elmo-machines/
 | Событие | Когда |
 |---|---|
 | `CMD.ACKED` | Получен ответ на ackable-команду (`kind: 'cmd'\|'tilt'`). `{ id, raw }`. |
+| `CMD.HOMING_REARM` | Посылка поиска метки (`meta.homing`): `SR` после `HM[1]=1` показал бит поиска 0 (после повторного чтения) — транспорт вернулся к `HM[1]=0`/`HM[1]=1`. `{ id, attempt, limit, sr, bit, pxBefore, pxAfter, topic, meta }`. |
+| `CMD.HOMING_UNARMED` | Повторы взвода исчерпаны, посылка без `meta.verifyMotionStart` продолжается (оборот без активного поиска). `{ id, attempts, sr, bit, topic, meta }`. С `verifyMotionStart` вместо него — `CMD.FAILED { reason: 'homing_not_armed', beforeBg: true, attempts, sr, bit }` до `BG`. |
 | `CMD.FAILED` | Таймаут на ackable-команде. `{ id, reason: 'timeout' }`; отдельный случай после `MO=1` — `{ reason: 'so_timeout' }`, если `SO` не стал `1` за `soReadyTimeoutMs`. |
 | `POLL.BAD_FRAME` | Атомарная часть/целый кадр poll не прошли валидацию. `{ id, role, missing, part?, cmd, raw }`. |
 

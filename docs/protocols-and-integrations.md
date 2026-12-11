@@ -121,7 +121,7 @@ Remote-control не меняет физические протоколы ELMO/Б
 - `MO=0` - выключить привод
 - `ST` - быстрая остановка
 - `BG` - запуск ранее заданного движения
-- `HM[1]=1` - homing / поиск нулевой метки
+- `HM[1]=1` - homing / поиск нулевой метки. Посылка поиска: `PX; HM[1]=0; HM[3]=3; HM[4]=2; HM[5]=0; HM[1]=1; PX; SR; SP; AC; DC; PR; SR; [PX; VX;] BG`. Каждое чтение `SR` после `HM[1]=1` — проверка бита «поиск активен» (бит 7, настройка `advanced.homingSrBit`). Бит 0: повтор чтения через 100 мс, затем повтор с `HM[1]=0` до 3 раз (событие транспорта `CMD.HOMING_REARM {attempt, limit, sr, bit, pxBefore, pxAfter}`). Повторы исчерпаны: в сценарии (`meta.verifyMotionStart`) — `CMD.FAILED {reason: 'homing_not_armed', beforeBg: true, attempts, sr}` до `BG`; при запуске оператором — `CMD.HOMING_UNARMED {attempts, sr, bit}`, посылка продолжается
 - `OL[2]=0/1` - выключение / включение тормоза внешней оси
 
 #### Команды движения

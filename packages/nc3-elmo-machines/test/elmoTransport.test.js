@@ -1226,3 +1226,225 @@ test('motor_on: a single faulty SR read followed by a clean one keeps waiting fo
   h.actor.send({ type: 'ELMO.RESP', raw: 'SO;1;' });
   assert.equal(acked(h.calls).at(-1).id, 'on');
 });
+
+// ---------------------------------------------------------------------------------------------
+// Homing arming check (stand 2026-12-11): the drive echoed HM[1]=1, SR bit 7 stayed 0 and the
+// axis made a full revolution with the search inactive. Replies use the stand form PARAM<CR>VALUE.
+// ---------------------------------------------------------------------------------------------
+const HOMING_BATCH = ['PX', 'HM[1]=0', 'HM[3]=3', 'HM[4]=2', 'HM[5]=0', 'HM[1]=1', 'PX', 'SR', 'SP=5', 'AC=1', 'DC=1', 'PR=100', 'SR', 'BG'];
+
+// srValues: the SR value for each SR read, in order (the last one repeats). 144 = SO + bit 7.
+function startHomingBatch({ srValues, cmds = HOMING_BATCH, meta = {}, effects = {} }) {
+  const clock = new SimulatedClock();
+  clock.increment(1000);
+  const h = makeHarness({ clock, timeoutMs: 1000, motionPollDelayMs: 500, ...effects });
+  let srRead = 0;
+  let pxRead = 0;
+  const reply = (raw) => h.actor.send({ type: 'ELMO.RESP', raw });
+  // Answer the part in flight like the drive. Returns the command that was answered.
+  function answer() {
+    const cmd = h.calls.sendCmd.at(-1);
+    if (cmd === 'SR') reply('SR\r' + srValues[Math.min(srRead++, srValues.length - 1)] + ';');
+    else if (cmd === 'PX') reply('PX\r' + (pxRead++ === 0 ? 2912711 : 0) + ';');
+    else if (cmd === 'SO') reply('SO\r1;');
+    else reply(cmd + ';');
+    return cmd;
+  }
+  // Answer parts until `stop` is the part in flight, or the transport stops sending.
+  function runUntil(stop, limit = 60) {
+    for (let i = 0; i < limit; i++) {
+      if (h.calls.sendCmd.at(-1) === stop) return true;
+      const before = h.calls.sendCmd.length;
+      answer();
+      if (h.calls.sendCmd.length === before) return false;
+    }
+    throw new Error('runUntil: limit');
+  }
+  h.actor.send({ type: 'UI.CMD', envelope: { id: 'init', kind: 'cmd', cmds, meta: { topic: 'driveInit', homing: true, homingSrBit: 7, waitForMotionDone: true, ...meta } } });
+  reply('probe-ok');
+  const count = (cmd) => h.calls.sendCmd.filter((c) => c === cmd).length;
+  const rearms = () => h.calls.emitEvent.filter((e) => e.type === 'CMD.HOMING_REARM');
+  const unarmed = () => h.calls.emitEvent.filter((e) => e.type === 'CMD.HOMING_UNARMED');
+  return { ...h, clock, reply, answer, runUntil, count, rearms, unarmed };
+}
+
+test('homing: an SR bit that is late gets one re-read after the settle time, no second HM[1]=1', () => {
+  const h = startHomingBatch({ srValues: [16, 144] });
+  assert.equal(h.runUntil('SR'), true);
+  const sent = h.calls.sendCmd.length;
+  h.answer();                                   // SR = 16: bit 7 is 0
+  assert.deepEqual(h.value(), { connected: 'homingArmSettle' });
+  assert.equal(h.calls.sendCmd.length, sent, 'nothing is sent during the settle time');
+  h.clock.increment(99);
+  assert.equal(h.calls.sendCmd.length, sent);
+  h.clock.increment(1);
+  assert.equal(h.calls.sendCmd.at(-1), 'SR', 'the same SR read is sent again');
+  h.answer();                                   // SR = 144: armed
+  assert.equal(h.calls.sendCmd.at(-1), 'SP=5');
+  assert.equal(h.count('HM[1]=1'), 1);
+  assert.equal(h.rearms().length, 0);
+  assert.equal(h.runUntil('BG'), true);
+  h.answer();
+  assert.deepEqual(h.value(), { connected: 'waitingForMotionDone' });
+  assert.equal(failed(h.calls).length, 0);
+});
+
+test('homing: SR bit 7 stays 0 after HM[1]=1 -> the arming sequence is repeated from HM[1]=0, then the revolution starts', () => {
+  const h = startHomingBatch({ srValues: [16, 16, 144] });
+  h.runUntil('SR'); h.answer();                 // 16
+  h.clock.increment(100); h.answer();           // re-read: 16 -> re-arm
+  assert.deepEqual(h.value(), { connected: 'homingArmSettle' });
+  assert.equal(h.rearms().length, 1);
+  const evt = h.rearms()[0];
+  assert.equal(evt.attempt, 1);
+  assert.equal(evt.limit, 3);
+  assert.equal(evt.sr, 16);
+  assert.equal(evt.bit, 7);
+  assert.equal(evt.pxBefore, 2912711, 'PX read before HM[1]=1');
+  assert.equal(evt.pxAfter, 0, 'PX read after HM[1]=1');
+  assert.equal(evt.topic, 'driveInit');
+  h.clock.increment(100);
+  assert.equal(h.calls.sendCmd.at(-1), 'HM[1]=0', 'the batch goes back to HM[1]=0: the sequence of a second search');
+  assert.equal(h.runUntil('BG'), true);
+  assert.equal(h.count('HM[1]=0'), 2);
+  assert.equal(h.count('HM[3]=3'), 2);
+  assert.equal(h.count('HM[1]=1'), 2);
+  assert.equal(h.count('PX'), 3, 'PX: before the sequence, and after each HM[1]=1');
+  assert.equal(h.count('PR=100'), 1);
+  assert.equal(h.count('BG'), 1);
+  h.calls.forwardResp.length = 0;
+  h.answer();                                   // BG echo
+  assert.deepEqual(h.value(), { connected: 'waitingForMotionDone' });
+  const raw = h.calls.forwardResp[0].raw;
+  assert.equal(raw.split('HM[1]=1').length - 1, 1, 'the forwarded echoes hold one pass only: ' + raw);
+  assert.equal(raw.split('HM[1]=0').length - 1, 1, raw);
+  assert.ok(raw.indexOf('PX\r2912711;') === 0, 'the PX read before the sequence is kept: ' + raw);
+  assert.ok(!/SR\r16;/.test(raw), 'the SR reads of the failed pass are dropped: ' + raw);
+  assert.ok(/SR\r144;/.test(raw));
+  assert.equal(failed(h.calls).length, 0);
+});
+
+test('homing: a batch without HM[1]=0 repeats from HM[1]=1', () => {
+  const cmds = ['HM[3]=3', 'HM[1]=1', 'SR', 'PR=100', 'BG'];
+  const h = startHomingBatch({ srValues: [16, 16, 144], cmds });
+  h.runUntil('SR'); h.answer();
+  h.clock.increment(100); h.answer();
+  h.clock.increment(100);
+  assert.equal(h.calls.sendCmd.at(-1), 'HM[1]=1');
+  assert.equal(h.runUntil('BG'), true);
+  assert.equal(h.count('HM[3]=3'), 1);
+  assert.equal(h.count('HM[1]=1'), 2);
+  assert.equal(h.rearms()[0].pxBefore, undefined, 'no PX read in the batch');
+});
+
+test('homing, operator search: the search never arms -> CMD.HOMING_UNARMED, the revolution runs as before the check existed', () => {
+  const h = startHomingBatch({ srValues: [16] });
+  for (let i = 0; i < 40; i++) {
+    if (h.runUntil('BG')) break;
+    h.clock.increment(100);
+  }
+  assert.equal(h.count('HM[1]=1'), 4, 'the first try and 3 repeats');
+  assert.equal(h.rearms().length, 3);
+  assert.equal(h.unarmed().length, 1);
+  const evt = h.unarmed()[0];
+  assert.equal(evt.attempts, 4);
+  assert.equal(evt.sr, 16);
+  assert.equal(evt.bit, 7);
+  assert.equal(evt.topic, 'driveInit');
+  assert.equal(h.count('PR=100'), 1, 'the rest of the batch is sent once');
+  assert.equal(h.count('SR'), 9, '8 reads for the 4 tries, then the read before BG decides nothing');
+  assert.equal(h.count('BG'), 1);
+  h.answer();                                   // BG echo
+  assert.deepEqual(h.value(), { connected: 'waitingForMotionDone' });
+  assert.equal(failed(h.calls).length, 0);
+  assert.equal(h.unarmed().length, 1, 'reported once');
+});
+
+test('homing, scenario: the search never arms -> homing_not_armed before BG, the axis does not turn', () => {
+  const cmds = HOMING_BATCH.slice(0, -1).concat(['PX', 'VX', 'BG']);
+  const h = startHomingBatch({ srValues: [16], cmds, meta: { verifyMotionStart: true } });
+  for (let i = 0; i < 40 && failed(h.calls).length === 0; i++) {
+    if (!h.runUntil('BG')) h.clock.increment(100);
+    else break;
+  }
+  assert.equal(h.count('BG'), 0, 'BG is never sent');
+  assert.equal(h.count('PR=100'), 0);
+  assert.equal(h.count('HM[1]=1'), 4, 'the first try and 3 repeats');
+  assert.equal(h.rearms().length, 3);
+  assert.deepEqual(h.rearms().map((e) => [e.pxBefore, e.pxAfter]), [[2912711, 0], [0, 0], [0, 0]],
+    'PX before a repeat is the read after the previous HM[1]=1');
+  const fail = failed(h.calls).at(-1);
+  assert.equal(fail.reason, 'homing_not_armed');
+  assert.equal(fail.beforeBg, true);
+  assert.equal(fail.attempts, 4);
+  assert.equal(fail.sr, 16);
+  assert.equal(fail.topic, 'driveInit');
+  assert.equal(h.unarmed().length, 0);
+  assert.equal(h.count('ST'), 0, 'no stop: nothing moved, the motor stays as it was');
+  assert.equal(h.count('MO=0'), 0);
+  assert.deepEqual(h.value(), { connected: 'idle' });
+  assert.equal(h.ctx().inFlight, null);
+});
+
+test('homing: the search drops out between HM[1]=1 and BG -> the second SR read arms it again', () => {
+  // SR reads: after HM[1]=1 -> armed; before BG -> 0, re-read 0; after the repeat -> armed, armed.
+  const h = startHomingBatch({ srValues: [144, 16, 16, 144, 144] });
+  h.runUntil('SR'); h.answer();
+  assert.equal(h.calls.sendCmd.at(-1), 'SP=5');
+  h.runUntil('SR'); h.answer();                 // before BG: 16
+  assert.deepEqual(h.value(), { connected: 'homingArmSettle' });
+  h.clock.increment(100); h.answer();           // re-read: 16 -> re-arm
+  assert.equal(h.rearms().length, 1);
+  h.clock.increment(100);
+  assert.equal(h.calls.sendCmd.at(-1), 'HM[1]=0');
+  assert.equal(h.runUntil('BG'), true);
+  assert.equal(h.count('BG'), 1);
+  assert.equal(h.count('PR=100'), 2, 'the setters after HM[1]=1 are sent again');
+  assert.equal(failed(h.calls).length, 0);
+});
+
+test('homing: a stop during the settle time ends the command; HM[1]=1 is not sent again', () => {
+  const h = startHomingBatch({ srValues: [16] });
+  h.runUntil('SR'); h.answer();
+  assert.deepEqual(h.value(), { connected: 'homingArmSettle' });
+  h.actor.send({ type: 'UI.CMD', envelope: { id: 'stop', kind: 'cmd', cmd: 'ST', meta: { topic: 'drive_stop' } } });
+  assert.equal(failed(h.calls).at(-1).reason, 'operator_aborted');
+  assert.equal(failed(h.calls).at(-1).id, 'init');
+  assert.equal(h.calls.sendCmd.at(-1), 'ST');
+  h.clock.increment(1000);
+  assert.equal(h.count('HM[1]=1'), 1);
+  assert.equal(h.count('BG'), 0);
+});
+
+test('homing: full init - the SO reply of MO=1 keeps its place when the batch goes back to HM[1]=0', () => {
+  const cmds = ['MO=1', 'OL[1]', 'PX', 'HM[1]=0', 'HM[1]=1', 'PX', 'SR', 'PR=100', 'SR', 'BG'];
+  const h = startHomingBatch({ srValues: [16, 16, 144], cmds, meta: { initMode: 'full' } });
+  h.runUntil('SR'); h.answer();
+  h.clock.increment(100); h.answer();
+  assert.equal(h.rearms().length, 1);
+  assert.equal(h.rearms()[0].pxBefore, 2912711);
+  h.clock.increment(100);
+  assert.equal(h.runUntil('BG'), true);
+  h.calls.forwardResp.length = 0;
+  h.answer();
+  const raw = h.calls.forwardResp[0].raw;
+  assert.ok(raw.indexOf('MO=1;') === 0, raw);
+  assert.ok(/SO\r1;/.test(raw), 'the SO reply is kept: ' + raw);
+  assert.ok(/OL\[1\];/.test(raw), raw);
+  assert.equal(raw.split('HM[1]=1').length - 1, 1, raw);
+  assert.equal(raw.split('HM[1]=0').length - 1, 1, raw);
+  assert.equal(h.count('HM[1]=0'), 2);
+  assert.equal(h.count('MO=1'), 1, 'MO=1 is not sent again');
+});
+
+test('homing: an SR read that does not parse, or a batch without meta.homing, decides nothing', () => {
+  const h = startHomingBatch({ srValues: ['?'] });
+  h.runUntil('SR'); h.answer();                 // "SR\r?;" - no number
+  assert.equal(h.calls.sendCmd.at(-1), 'SP=5');
+  assert.equal(h.rearms().length, 0);
+
+  const plain = startHomingBatch({ srValues: [16], meta: { homing: false } });
+  assert.equal(plain.runUntil('BG'), true);
+  assert.equal(plain.count('HM[1]=1'), 1);
+  assert.equal(plain.rearms().length, 0);
+});
