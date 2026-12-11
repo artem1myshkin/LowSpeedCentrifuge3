@@ -213,6 +213,51 @@ test('evaluateMsReady waits for the ramp, then MS=0, then times out', () => {
   assert.equal(unknown.ms, null);
 });
 
+test('evaluateMsReady: a TR[4] dwell that is running at the deadline is allowed to end', () => {
+  const { evaluateMsReady } = require('../src/scenario');
+  // Stand 2026-12-11: window 1 deg/s, dwell 10 s, timeout 10 s, estimated ramp 35.9 s.
+  const win = { msTimeoutMs: 10000, targetDegSec: 20, windowDegSec: 1, windowMs: 10000 };
+  const T0 = 1700000000000;
+  const at = (st, t, measuredDegSec) => evaluateMsReady(st, 1, T0 + t, Object.assign({ measuredDegSec }, win));
+  const start = () => evaluateMsReady(null, 2, T0, Object.assign({ rampMs: 35900, measuredDegSec: 2.05 }, win));
+  let st = start();
+  st = at(st, 37000, 18.9);              // the real ramp is slower than the estimate
+  assert.equal(st.inWindow, false);
+  st = at(st, 38000, 19.4);              // in the window 2.1 s after the estimated ramp end
+  assert.equal(st.inWindowSince, T0 + 38000);
+  st = at(st, 45900, 20.047);            // deadline: 7.9 s of the 10 s dwell are done
+  assert.equal(st.ready, false);
+  assert.equal(st.timedOut, false);
+  st = at(st, 47900, 20.047);
+  assert.equal(st.timedOut, false);
+  st = at(st, 48000, 20.047);            // dwell complete
+  assert.equal(st.ready, true);
+  assert.equal(st.readyBy, 'window');
+  assert.equal(st.timedOut, false);
+
+  // Out of the window at the deadline: timeout, as before.
+  let slow = start();
+  slow = at(slow, 45800, 15.7);
+  assert.equal(slow.timedOut, false);
+  slow = at(slow, 45900, 15.8);
+  assert.equal(slow.timedOut, true);
+
+  // In the window at the deadline, then out of it before the dwell ends: timeout.
+  let drop = start();
+  drop = at(drop, 40000, 19.5);
+  drop = at(drop, 46000, 20.0);
+  assert.equal(drop.timedOut, false);
+  drop = at(drop, 47000, 21.3);
+  assert.equal(drop.ready, false);
+  assert.equal(drop.timedOut, true);
+
+  // No speed sample after the deadline: timeout.
+  let blind = start();
+  blind = at(blind, 40000, 19.5);
+  blind = at(blind, 46000, undefined);
+  assert.equal(blind.timedOut, true);
+});
+
 test('evaluateMsReady: MS=2 at steady JV is ready once VX stays in the TR[3] window for TR[4] ms', () => {
   const { evaluateMsReady } = require('../src/scenario');
   const win = { msTimeoutMs: 10000, targetDegSec: 2, windowDegSec: 0.5, windowMs: 100 };

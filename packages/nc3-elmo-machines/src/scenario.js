@@ -197,7 +197,12 @@ function evaluateMsReady(state, ms, nowMs, options) {
   const readyByMs = !inRamp && !windowKnown && msKnown && msValue === 0;
   const readyByWindow = inWindow && inWindowMs >= windowMs;
   const ready = readyByMs || readyByWindow;
-  const timedOut = !ready && now >= deadlineAt;
+  // The timeout limits the time to get INTO the window. A stabilisation time (TR[4]) that is
+  // still running at the deadline is allowed to end: with TR[4] equal to the timeout (stand
+  // 2026-12-11, both 10 s) the step failed at 20.047 deg/s against a 20 deg/s setpoint, because
+  // the dwell could only end in time if the speed was in the window before the estimated ramp
+  // end. Leaving the window after the deadline is still a timeout.
+  const timedOut = !ready && now >= deadlineAt && !inWindow;
   return {
     startedAt,
     rampMs,
