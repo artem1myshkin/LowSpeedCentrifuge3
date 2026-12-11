@@ -1184,7 +1184,9 @@ check('BUN state register: a zero pass waits for the BUN to leave the jog after 
   const run = runNode('BUN AutoTilt', { topic: 'bun_cmd_setpoint', payload: -170 * 3600, mode: 'Автоматический' }, ctx);
   run.timers.find(t => t.ms === 300).fn();
   runNode('BUN AutoTilt', { topic: 'bun_state', payload: { state: 13 } }, ctx);
-  const r = runNode('BUN AutoTilt', { topic: 'bun_angle', payload: 7 * 3600 }, ctx);
+  runNode('BUN AutoTilt', { topic: 'bun_angle', payload: 7 * 3600 }, ctx);
+  assert.equal(ctx.flow.get('bun_auto_state').phase, 'zero_pass', '177° remain: the jog goes on until 45° remain');
+  const r = runNode('BUN AutoTilt', { topic: 'bun_angle', payload: -126 * 3600 }, ctx);
   assert.equal(ctx.flow.get('bun_auto_state').phase, 'zero_pass_stop');
   assert.ok(!r.timers.some(t => t.ms === 1000), 'no pause timer with the state register');
   runNode('BUN AutoTilt', { topic: 'bun_state', payload: { state: 13 } }, ctx);
@@ -1321,14 +1323,14 @@ check('BUN AutoTilt: a short path across the ±180° stop goes through 0 by jog,
   withNow(t0 + 300, () => run.timers.find(t => t.ms === 300).fn());
   assert.deepEqual(run.sent[1][1], { topic: 'bun_cmd', payload: 'slowdown' });
   let angle = start, t = t0 + 300, res = null, stopAt = null;
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 600; i++) {
     t += 1000; angle -= Math.round(0.6 * 3600);
     res = withNow(t, () => runNode('BUN AutoTilt', { topic: 'bun_angle', payload: angle }, ctx));
     if (autoState(ctx).phase === 'zero_pass_stop') { stopAt = angle; break; }
   }
   assert.ok(stopAt !== null, 'the pass ends');
-  // |−170° − a| ≤ 180° − 2° → a ≤ 8°: the BUN is stopped as soon as the short path goes through 0.
-  assert.ok(stopAt / 3600 <= 8 && stopAt / 3600 > 7, 'stopped at ' + stopAt / 3600);
+  // The jog goes on until 45° remain (advanced.tiltJogHandoverSec): |−170° − a| ≤ 45° → a ≤ −125°.
+  assert.ok(stopAt / 3600 <= -125 && stopAt / 3600 > -126, 'stopped at ' + stopAt / 3600);
   const stopMsg = res.sent.find(m => m[1]);
   assert.deepEqual(stopMsg[1], { topic: 'bun_cmd', payload: 'stop' });
   withNow(t + 1000, () => res.timers.find(x => x.ms === 1000).fn());
@@ -1423,7 +1425,7 @@ check('Tilt correction: Δφ is added to the SET angle when the box is on and th
   assert.equal(autoState(ctx).correction_arcsec, 11);
   assert.equal(ctx.global.get('bun_target_seconds'), 36000, 'the tabs restore the operator setpoint');
   ctx.global.set('bun_auto_state', autoState(ctx));
-  const cal = runNode('BUN Calibration', { topic: 'bun_angle', payload: 1234 }, ctx).out;
+  const cal = runNode('BUN Calibration', { topic: 'bun_angle', payload: 1234 }, ctx).out[0];
   assert.equal(cal.payload, 1234, 'the measured angle is shown without the correction');
   assert.equal(cal.raw_angle, 1234);
   assert.ok(Math.abs(cal.tilt_correction.arcsec - Math.round(CORR_ARCSEC * 10) / 10) < 1e-9, JSON.stringify(cal.tilt_correction));
@@ -1703,6 +1705,313 @@ check('BEP flow: circlogram nodes are gone; cmd? routes bep_tc_start/abort/set t
     const f = flows.find(n => n.id === id).format;
     assert.ok(f.includes('{ min: -180, max: 180 }'), id + ' accepts ±180°');
   }
+});
+
+// ---------------- 2026-12-11: FF[1] in the head pair switch, VH[2] limit for the homing speed ----------------
+function freshSettings(extraAdvanced) {
+  const s = JSON.parse(JSON.stringify(settings));
+  Object.assign(s.advanced, extraAdvanced || {});
+  return s;
+}
+
+check('Head pair switch writes FF[1] after KP[2]: 2.5E-8 (high) / 1E-6 (low), decimal form (ELMO, 2026-12)', () => {
+  const split = r => r.out.payload.split(/;\r/).map(x => x.replace(/\r$/, ''));
+  const ctx = makeCtx({ settings, nc3, current_range: 'low' });
+  let cmds = split(runNode('CommandHandler', { topic: 'set_resolution', payload: { resolution: 'high' } }, ctx));
+  assert.equal(cmds[cmds.indexOf('KP[2]=0.0000005') + 1], 'FF[1]=0.000000025', cmds.join(' '));
+  cmds = split(runNode('CommandHandler', { topic: 'set_resolution', payload: { resolution: 'low' } }, ctx));
+  assert.equal(cmds[cmds.indexOf('KP[2]=0.00001') + 1], 'FF[1]=0.000001', cmds.join(' '));
+  assert.ok(!cmds.some(c => /=\-?[\d.]+e[+-]?\d/i.test(c)), cmds.join(' '));
+  const full = runNode('CommandHandler', { topic: 'driveInit', payload: { resolution: 'high', mode: 'full' } },
+    makeCtx({ settings, nc3, current_range: 'low' }), { runTimers: true, maxTimerMs: Infinity });
+  assert.ok(full.sent[2][0].payload.includes('KP[2]=0.0000005;\rFF[1]=0.000000025;\rSD='), full.sent[2][0].payload);
+});
+
+check('Homing speed above VH[2] of the head pair is limited to VH[2] (VH[2] is the limit for every speed)', () => {
+  const driveState = { position: 0, resolution: 'high' };
+  const ctx = makeCtx({ settings: freshSettings({ homingSpeedDegSec: 10 }), nc3, current_range: 'high', drive_vh2_ticks: { high: 3640888 }, drive_state: driveState });
+  const r = runNode('CommandHandler', { topic: 'driveInit', payload: null }, ctx);
+  const cmds = r.out.payload.split(/;\r/).map(x => x.replace(/\r$/, ''));
+  assert.equal(cmds.find(c => c.startsWith('SP=')), 'SP=3640888');
+  assert.ok(r.logs.some(l => l[0] === 'warn' && /VH\[2\]/.test(l[1])), JSON.stringify(r.logs));
+  assert.ok(Math.abs(r.out.elmo_meta.homingSpeedDegSec - 5) < 0.001, String(r.out.elmo_meta.homingSpeedDegSec));
+  // 5 deg/s against VH[2] = 5 deg/s: one tick of rounding, limited with no message
+  const same = runNode('CommandHandler', { topic: 'driveInit', payload: null },
+    makeCtx({ settings, nc3, current_range: 'high', drive_vh2_ticks: { high: 3640888 }, drive_state: driveState }));
+  assert.ok(same.out.payload.includes('SP=3640888;'), same.out.payload);
+  assert.ok(!same.logs.some(l => l[0] === 'warn'), JSON.stringify(same.logs));
+  // below the limit: not changed
+  const ok = runNode('CommandHandler', { topic: 'driveInit', payload: null }, makeCtx({ settings, nc3, current_range: 'high', drive_state: driveState }));
+  assert.ok(ok.out.payload.includes('SP=3640889;'), ok.out.payload);
+});
+
+// ---------------- 2026-12-11: BUN past the ±180° mark (the sensor reading wraps, the stop is at about ±181°) ----------------
+const TURN_SEC = 360 * 3600;
+function sensorOf(trueSec) { return trueSec > 648000 ? trueSec - TURN_SEC : (trueSec < -648000 ? trueSec + TURN_SEC : trueSec); }
+// One BUN angle sample through the real chain: BUN Calibration -> BUN AutoTilt. trueSec is the real angle.
+function bunSample(ctx, trueSec, t, opts) {
+  return withNow(t, () => {
+    const cal = runNode('BUN Calibration', { topic: 'bun_angle', payload: sensorOf(trueSec) }, ctx).out;
+    const tilt = runNode('BUN AutoTilt', cal[0], ctx, opts);
+    return { cal, tilt };
+  });
+}
+// BUN went to +180° and stopped 36″ past the mark: the sensor shows −179°59′24″.
+function pastPlusStop(ctx) {
+  bunSample(ctx, 647990, 1000);
+  bunSample(ctx, 648036, 2000);
+  assert.equal(ctx.global.get('bun_angle'), 648036);
+}
+function startAutoFromStop(ctx, target) {
+  pastPlusStop(ctx);
+  const run = withNow(3000, () => runNode('BUN AutoTilt', { topic: 'bun_cmd_setpoint', payload: target, mode: 'Автоматический' }, ctx));
+  withNow(3300, () => run.timers.find(t => t.ms === 300).fn());
+  return run;
+}
+
+check('BUN Calibration: a reading that jumps from +180° to −180° is the same stop: real angle +180.01°, journal, side saved once', () => {
+  const ctx = makeCtx({ settings: freshSettings(), bun: {} });
+  const cal = sensor => runNode('BUN Calibration', { topic: 'bun_angle', payload: sensor }, ctx).out;
+  let o = cal(170 * 3600);
+  assert.equal(o[0].payload, 170 * 3600);
+  assert.equal(o[1], null);
+  assert.equal(o[2], null);
+  o = cal(177 * 3600 + 10);
+  assert.equal(o[2].topic, 'bun_wrap_persist');
+  assert.equal(o[2].payload.advanced.tiltWrap.side, 1);
+  assert.ok(o[2].payload.general && o[2].payload.advanced.trWindows, 'the whole settings object goes to the file');
+  assert.equal(ctx.global.get('settings').advanced.tiltWrap.side, 1);
+  o = cal(647990);
+  assert.equal(o[0].payload, 647990);
+  assert.equal(o[2], null, 'the side is written once');
+  o = cal(-647964);
+  assert.equal(o[0].payload, 648036, 'real angle +180°0′36″');
+  assert.equal(o[0].raw_angle, 648036);
+  assert.equal(o[0].sensor_angle, -647964);
+  assert.equal(o[0].wrap_offset, TURN_SEC);
+  assert.equal(ctx.global.get('bun_angle'), 648036);
+  assert.equal(o[1].topic, 'journal_event');
+  assert.equal(o[1].payload.type, 'warning');
+  assert.ok(/прошёл отметку \+180°/.test(o[1].payload.message) && /\+180\.0100°/.test(o[1].payload.message) && /-179\.9900°/.test(o[1].payload.message), o[1].payload.message);
+  assert.ok(!CYR.test(o[1].payload.message_en), o[1].payload.message_en);
+  o = cal(-647960);
+  assert.equal(o[0].payload, 648040);
+  assert.equal(o[1], null, 'one journal line for one pass of the mark');
+  o = cal(647900);
+  assert.equal(o[0].payload, 647900);
+  assert.equal(o[1].payload.type, 'info');
+  assert.ok(/вернулся в диапазон ±180°/.test(o[1].payload.message), o[1].payload.message);
+  // noise of a few arc seconds at exactly 180° gives a continuous angle, no journal lines, no file writes
+  const c1 = makeCtx({ settings: freshSettings(), bun: {} });
+  const cal1 = sensor => runNode('BUN Calibration', { topic: 'bun_angle', payload: sensor }, c1).out;
+  cal1(647998);
+  let lines = 0, writes = 0;
+  [-647998, 647997, -647996, 647999, -647999].forEach(sv => {
+    const x = cal1(sv);
+    if (x[1]) lines++;
+    if (x[2]) writes++;
+    assert.ok(Math.abs(x[0].payload - 648000) <= 4, 'continuous angle: ' + x[0].payload);
+  });
+  assert.equal(lines, 0);
+  assert.equal(writes, 0);
+  // the −180° stop
+  const c2 = makeCtx({ settings: freshSettings(), bun: {} });
+  runNode('BUN Calibration', { topic: 'bun_angle', payload: -647990 }, c2);
+  o = runNode('BUN Calibration', { topic: 'bun_angle', payload: 647980 }, c2).out;
+  assert.equal(o[0].payload, -648020);
+  assert.ok(/прошёл отметку −180°/.test(o[1].payload.message), o[1].payload.message);
+});
+
+check('BUN Calibration: a reading that leaves the stop zone (180° + tiltStopZoneSec) is reported: the real angle is lost', () => {
+  const ctx = makeCtx({ settings: freshSettings(), bun: {} });
+  const cal = trueSec => runNode('BUN Calibration', { topic: 'bun_angle', payload: sensorOf(trueSec) }, ctx).out;
+  cal(647990);
+  let o = cal(658000);
+  assert.equal(o[0].payload, 658000, '182.78° is inside the default zone of 3°');
+  o = cal(659500);
+  assert.equal(o[0].payload, 659500 - TURN_SEC, '183.19° is outside the zone: the sensor reading is used');
+  assert.equal(o[1].payload.type, 'error');
+  assert.ok(/вышел за зону упора ±183\.0°/.test(o[1].payload.message) && /tiltStopZoneSec/.test(o[1].payload.message), o[1].payload.message);
+  assert.ok(!CYR.test(o[1].payload.message_en), o[1].payload.message_en);
+  // a wider zone from settings.json keeps the track
+  const c2 = makeCtx({ settings: freshSettings({ tiltStopZoneSec: 18000 }), bun: {} });
+  runNode('BUN Calibration', { topic: 'bun_angle', payload: 647990 }, c2);
+  runNode('BUN Calibration', { topic: 'bun_angle', payload: sensorOf(658000) }, c2);
+  o = runNode('BUN Calibration', { topic: 'bun_angle', payload: sensorOf(659500) }, c2).out;
+  assert.equal(o[0].payload, 659500);
+  assert.equal(o[1], null);
+  // the "Set Zero" command changes the reading in a step of up to 180°: not reported
+  const c3 = makeCtx({ settings: freshSettings(), bun: {} });
+  runNode('BUN Calibration', { topic: 'bun_angle', payload: 647990 }, c3);
+  runNode('BUN Calibration', { topic: 'bun_angle', payload: -647964 }, c3);
+  o = runNode('BUN Calibration', { topic: 'bun_angle', payload: 0 }, c3).out;
+  assert.equal(o[0].payload, 0);
+  assert.equal(o[1].payload.type, 'info', o[1].payload.message);
+});
+
+check('BUN Calibration: after a restart the saved side of the stop decides an ambiguous reading; no file write before the settings are loaded', () => {
+  const cal = (ctx, sensor) => runNode('BUN Calibration', { topic: 'bun_angle', payload: sensor }, ctx).out;
+  const saved = { tiltWrap: { side: 1, angleSec: 648036, at: '2026-12-11T10:00:00.000Z' } };
+  let o = cal(makeCtx({ settings: freshSettings(saved), bun: {} }), -647964);
+  assert.equal(o[0].payload, 648036, 'BUN was left at the + stop');
+  assert.equal(o[2], null);
+  // a saved side, but BUN is far from the stop: the reading is used as it is and the side is cleared
+  o = cal(makeCtx({ settings: freshSettings(saved), bun: {} }), -100 * 3600);
+  assert.equal(o[0].payload, -100 * 3600);
+  assert.equal(o[2].payload.advanced.tiltWrap.side, 0);
+  // no saved side: the reading is used as it is
+  o = cal(makeCtx({ settings: freshSettings(), bun: {} }), -647964);
+  assert.equal(o[0].payload, -647964);
+  assert.equal(o[2].payload.advanced.tiltWrap.side, -1);
+  // the settings are not loaded yet: nothing goes to SettingsPersist (an empty object would overwrite settings.json)
+  const early = makeCtx({});
+  o = cal(early, 647990);
+  assert.equal(o[0].payload, 647990);
+  assert.equal(o[2], null);
+  assert.equal(early.global.get('settings'), undefined);
+});
+
+check('BUN AutoTilt: from +180.01° (sensor −179.99°) the move to 0 goes away from the stop with «Меньше»; setpoint and GO when 45° remain', () => {
+  const ctx = makeCtx({ settings: freshSettings(), bun: {} });
+  pastPlusStop(ctx);
+  const t0 = 5000000;
+  const run = withNow(t0, () => runNode('BUN AutoTilt', { topic: 'bun_cmd_setpoint', payload: 0, mode: 'Автоматический' }, ctx));
+  const first = run.sent[0];
+  assert.equal(first[0], null, 'no setpoint and no GO from the wrapped reading');
+  assert.deepEqual(first[2], { topic: 'tilt_brake', payload: 0 });
+  const m = first[3].payload;
+  assert.ok(/за отметкой ±180°/.test(m.message) && /«Меньше»/.test(m.message) && /датчик показывает -179\.9900°/.test(m.message) && /не больше 45°/.test(m.message), m.message);
+  assert.ok(/past the ±180° mark/.test(m.message_en) && !CYR.test(m.message_en), m.message_en);
+  assert.equal(autoState(ctx).phase, 'zero_pass');
+  assert.equal(autoState(ctx).pass_reason, 'beyond');
+  withNow(t0 + 300, () => run.timers.find(t => t.ms === 300).fn());
+  assert.deepEqual(run.sent[1][1], { topic: 'bun_cmd', payload: 'slowdown' });
+  let angle = 648036, t = t0 + 300, res = null, stopAt = null;
+  const cmds = [];
+  for (let i = 0; i < 400; i++) {
+    t += 1000; angle -= 2160;
+    res = bunSample(ctx, angle, t).tilt;
+    sentFlat(res).forEach(x => { if (x && x[1]) cmds.push(x[1].payload); });
+    if (autoState(ctx).phase === 'zero_pass_stop') { stopAt = angle; break; }
+  }
+  assert.ok(stopAt !== null, 'the pass ends');
+  assert.ok(stopAt / 3600 <= 45 && stopAt / 3600 > 44, 'stopped at ' + stopAt / 3600);
+  assert.deepEqual(cmds, ['stop'], 'the only command during the pass is the stop at its end: ' + cmds.join(','));
+  withNow(t + 1000, () => res.timers.find(x => x.ms === 1000).fn());
+  const goStart = res.sent[res.sent.length - 1];
+  assert.deepEqual(goStart[0], { topic: 'bun_cmd_setpoint', payload: 0 });
+  assert.equal(goStart[2], null, 'the brake stays released');
+  assert.ok(/отход от упора ±180° выполнен/.test(goStart[3].payload.message), goStart[3].payload.message);
+  assert.ok(!CYR.test(goStart[3].payload.message_en), goStart[3].payload.message_en);
+  withNow(t + 1300, () => res.timers.filter(x => x.ms === 300).pop().fn());
+  assert.deepEqual(res.sent[res.sent.length - 1][1], { topic: 'bun_cmd', payload: 'go' });
+});
+
+check('BUN AutoTilt: from +180.01° a near setpoint also starts with the jog; the pass of the setpoint is not "wrong direction"', () => {
+  const ctx = makeCtx({ settings: freshSettings(), bun: {} });
+  const run = startAutoFromStop(ctx, 170 * 3600);
+  assert.equal(run.sent[0][0], null, 'no GO from the wrapped reading, also for a setpoint 10° away');
+  assert.deepEqual(run.sent[1][1], { topic: 'bun_cmd', payload: 'slowdown' });
+  bunSample(ctx, Math.round(179.5 * 3600), 4000);
+  assert.equal(autoState(ctx).phase, 'zero_pass', 'inside ±180° but not yet inside ±178°');
+  bunSample(ctx, Math.round(177.9 * 3600), 5000);
+  assert.equal(autoState(ctx).phase, 'zero_pass_stop');
+  // setpoint +179.5°: the jog goes past the setpoint on the way out of the stop zone
+  const c2 = makeCtx({ settings: freshSettings(), bun: {} });
+  startAutoFromStop(c2, Math.round(179.5 * 3600));
+  [180.0, 179.4, 178.8, 178.2].forEach((deg, i) => {
+    bunSample(c2, Math.round(deg * 3600), 4000 + i * 1000);
+    assert.equal(autoState(c2).status, 'moving', 'at ' + deg);
+    assert.equal(autoState(c2).phase, 'zero_pass', 'at ' + deg);
+  });
+  bunSample(c2, Math.round(177.6 * 3600), 8000);
+  assert.equal(autoState(c2).phase, 'zero_pass_stop');
+  // manual mode: the same jog, the operator controls the brake
+  const c3 = makeCtx({ settings: freshSettings(), bun: {} });
+  pastPlusStop(c3);
+  const man = withNow(3000, () => runNode('BUN AutoTilt', { topic: 'bun_cmd_setpoint', payload: 0, mode: 'Ручной' }, c3));
+  assert.equal(man.sent[0][0], null);
+  assert.equal(man.sent[0][2], null);
+  assert.equal(autoState(c3).status, 'manual_go');
+  assert.equal(autoState(c3).phase, 'zero_pass');
+  const cancel = runNode('BUN AutoTilt', { topic: 'bun_cmd', payload: 'stop' }, c3);
+  assert.ok(/отход от упора ±180° прерван/.test(cancel.out[3].payload.message), cancel.out[3].payload.message);
+});
+
+check('BUN AutoTilt: near the stop a jog that goes the wrong way is stopped after 0.25° (the stop is about 1° away)', () => {
+  const ctx = makeCtx({ settings: freshSettings(), bun: {} });
+  startAutoFromStop(ctx, 0);
+  bunSample(ctx, 648036 + 500, 4000);
+  assert.equal(autoState(ctx).status, 'moving', '0.14° is inside the tolerance');
+  const r = bunSample(ctx, 648036 + 1000, 5000, { runTimers: true }).tilt;
+  assert.equal(autoState(ctx).status, 'wrong_direction');
+  assert.ok(r.sent.some(x => x[1] && x[1].payload === 'stop'), 'BUN stopped');
+  assert.ok(brakeEngaged(r.sent), 'brake engaged');
+});
+
+check('BUN AutoTilt: a jog near the stop with no change of the angle in 10 samples is "stalled"; far from the stop there is no such check', () => {
+  const ctx = makeCtx({ settings: freshSettings(), bun: {} });
+  startAutoFromStop(ctx, 0);
+  let r;
+  for (let i = 0; i < 9; i++) {
+    r = bunSample(ctx, 648036 - (i % 2) * 3, 4000 + i * 1000, { runTimers: true }).tilt;
+    assert.equal(autoState(ctx).status, 'moving', 'sample ' + i);
+  }
+  r = bunSample(ctx, 648036, 13000, { runTimers: true }).tilt;
+  const st = autoState(ctx);
+  assert.equal(st.status, 'stalled');
+  assert.ok(/угол не меняется 10 отсчётов/.test(st.message) && /«Меньше»/.test(st.message), st.message);
+  assert.ok(!CYR.test(st.message_en), st.message_en);
+  assert.ok(r.sent.some(x => x[1] && x[1].payload === 'stop'), 'BUN stopped');
+  assert.ok(brakeEngaged(r.sent), 'brake engaged');
+  // a pass through 0 that starts far from the stop: no check by time, the sequence waits
+  const c2 = makeCtx({ settings: freshSettings(), bun: {} });
+  c2.global.set('bun_angle', 100 * 3600);
+  const run2 = withNow(1000, () => runNode('BUN AutoTilt', { topic: 'bun_cmd_setpoint', payload: -100 * 3600, mode: 'Автоматический' }, c2));
+  withNow(1300, () => run2.timers.find(t => t.ms === 300).fn());
+  for (let i = 0; i < 30; i++) withNow(2000 + i * 1000, () => runNode('BUN AutoTilt', { topic: 'bun_angle', payload: 100 * 3600 }, c2));
+  assert.equal(autoState(c2).status, 'moving');
+  assert.equal(autoState(c2).phase, 'zero_pass');
+});
+
+check('BUN AutoTilt: a GO to +180° that ends 3″ past the mark is "reached" (the sensor shows −179°59′57″)', () => {
+  const ctx = makeCtx({ settings: freshSettings(), bun: {} });
+  bunSample(ctx, 170 * 3600, 1000);
+  const run = withNow(2000, () => runNode('BUN AutoTilt', { topic: 'bun_cmd_setpoint', payload: 648000, mode: 'Автоматический' }, ctx));
+  assert.deepEqual(run.sent[0][0], { topic: 'bun_cmd_setpoint', payload: 648000 }, '10° to the setpoint: a direct GO');
+  withNow(2300, () => run.timers.find(t => t.ms === 300).fn());
+  bunSample(ctx, 647000, 3000);
+  let last;
+  for (let i = 0; i < 3; i++) last = bunSample(ctx, 648003, 4000 + i * 1000, { runTimers: true });
+  assert.equal(last.cal[0].sensor_angle, -647997);
+  const st = autoState(ctx);
+  assert.equal(st.status, 'complete');
+  assert.equal(st.error_seconds, 3);
+  assert.ok(brakeEngaged(last.tilt.sent), 'brake engaged at the end');
+});
+
+check('BUN Calibration wiring: journal and SettingsPersist outputs; the saved side survives a settings form save and a restart', () => {
+  const cal = flows.find(n => n.id === '94eeeeb32753f795');
+  assert.equal(cal.outputs, 3);
+  assert.ok(cal.wires[0].includes(byName['BUN AutoTilt'].id));
+  const journalOut = flows.find(n => n.id === cal.wires[1][0]);
+  assert.equal(journalOut.type, 'link out');
+  assert.deepEqual(journalOut.links, flows.find(n => n.id === 'bun-autotilt-journal-out').links, 'same journal link as BUN AutoTilt');
+  const persistOut = flows.find(n => n.id === cal.wires[2][0]);
+  assert.equal(persistOut.type, 'link out');
+  const persistIn = flows.find(n => n.id === persistOut.links[0]);
+  assert.ok(persistIn.links.includes(persistOut.id) && persistIn.wires[0].includes(byName.SettingsPersist.id));
+  const s = freshSettings({ tiltWrap: { side: 1, angleSec: 648036, at: '2026-12-11T10:00:00.000Z' } });
+  const sp = runNode('SettingsPersist', { topic: 'bun_wrap_persist', settings: s, payload: s }, makeCtx({}));
+  assert.equal(sp.out[1], null, 'the settings form is not reloaded');
+  assert.equal(JSON.parse(sp.out[0].payload).advanced.tiltWrap.side, 1);
+  // the settings form was loaded before BUN reached the stop: its save must not clear the side
+  const form = runNode('SettingsNormalize', { topic: 'settings_aply', payload: { advanced: { tiltWrap: { side: 0, angleSec: 0, at: null } } } }, makeCtx({ settings: s })).out[0].payload;
+  assert.equal(form.advanced.tiltWrap.side, 1);
+  const bad = runNode('SettingsNormalize', { topic: 'settings_aply', payload: { advanced: { tiltWrap: { side: 5 } } } }, makeCtx({})).out[0].payload;
+  assert.equal(bad.advanced.tiltWrap.side, 0);
+  const boot = runNode('SettingsBootstrap', { payload: JSON.stringify(s) }, makeCtx({})).out;
+  assert.equal(boot.payload.advanced.tiltWrap.side, 1, 'the side is read back from settings.json at the start');
 });
 
 console.log(failures ? ('\n' + failures + ' FAILED') : '\nall harness checks passed');
